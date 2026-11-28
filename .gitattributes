@@ -1,0 +1,5 @@
+# Fins de ligne Unix partout : les fichiers sont lus par des conteneurs Linux,
+# un CRLF Windows casserait mosquitto.conf, telegraf.conf ou le Dockerfile après un clone.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
