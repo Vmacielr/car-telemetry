@@ -1,0 +1,128 @@
+# Car Telemetry — stack d'acquisition et de visualisation OBD2
+# Flux : simulateur / téléphone -> Mosquitto (MQTT) -> Telegraf -> InfluxDB -> Grafana
+#
+# Principes de sécurité :
+#  - aucun secret dans ce fichier : tout vient de .env (non versionné, voir .env.example)
+#  - ports publiés uniquement sur 127.0.0.1 (rien n'est exposé sur le réseau local)
+#  - MQTT sans accès anonyme (utilisateur + mot de passe obligatoires)
+#  - images épinglées sur des versions précises (pas de :latest)
+#  - réseau interne dédié ; InfluxDB n'est joignable que par Telegraf et Grafana
+
+name: car-telemetry
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0.20
+    container_name: ct-mosquitto
+    restart: unless-stopped
+    environment:
+      MQTT_USER: ${MQTT_USER:?MQTT_USER manquant dans .env}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:?MQTT_PASSWORD manquant dans .env}
+    # Génère le fichier de mots de passe (haché) au démarrage à partir de .env
+    entrypoint: >
+      sh -c "mosquitto_passwd -b -c /mosquitto/data/passwd \"$$MQTT_USER\" \"$$MQTT_PASSWORD\" &&
+             chmod 0700 /mosquitto/data/passwd && chown mosquitto:mosquitto /mosquitto/data/passwd &&
+             exec mosquitto -c /mosquitto/config/mosquitto.conf"
+    volumes:
+      - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+    ports:
+      - "127.0.0.1:1883:1883"
+    networks: [telemetry]
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -u \"$$MQTT_USER\" -P \"$$MQTT_PASSWORD\" -t '$$SYS/broker/uptime' -C 1 -W 3"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  influxdb:
+    image: influxdb:2.7.11
+    container_name: ct-influxdb
+    restart: unless-stopped
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUX_ADMIN_USER:?}
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUX_ADMIN_PASSWORD:?}
+      DOCKER_INFLUXDB_INIT_ORG: ${INFLUX_ORG:?}
+      DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUX_BUCKET:?}
+      DOCKER_INFLUXDB_INIT_RETENTION: ${INFLUX_RETENTION:-30d}
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUX_TOKEN:?}
+    volumes:
+      - influxdb-data:/var/lib/influxdb2
+    ports:
+      - "127.0.0.1:8086:8086"   # interface web InfluxDB, accessible seulement depuis ce PC
+    networks: [telemetry]
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  telegraf:
+    image: telegraf:1.32.3
+    container_name: ct-telegraf
+    restart: unless-stopped
+    environment:
+      MQTT_USER: ${MQTT_USER}
+      MQTT_PASSWORD: ${MQTT_PASSWORD}
+      INFLUX_TOKEN: ${INFLUX_TOKEN}
+      INFLUX_ORG: ${INFLUX_ORG}
+      INFLUX_BUCKET: ${INFLUX_BUCKET}
+    volumes:
+      - ./telegraf/telegraf.conf:/etc/telegraf/telegraf.conf:ro
+    networks: [telemetry]
+    depends_on:
+      mosquitto: { condition: service_healthy }
+      influxdb: { condition: service_healthy }
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    container_name: ct-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_SECURITY_COOKIE_SAMESITE: strict
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      INFLUX_TOKEN: ${INFLUX_TOKEN}
+      INFLUX_ORG: ${INFLUX_ORG}
+      INFLUX_BUCKET: ${INFLUX_BUCKET}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"   # 3001 par défaut (3000 souvent déjà pris)
+    networks: [telemetry]
+    depends_on:
+      influxdb: { condition: service_healthy }
+
+  # Simulateur de données moteur : remplacé plus tard par le téléphone + adaptateur OBD2.
+  # Lancer sans lui : docker compose up -d mosquitto influxdb telegraf grafana
+  simulator:
+    build: ./simulator
+    container_name: ct-simulator
+    restart: unless-stopped
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: "1883"
+      MQTT_USER: ${MQTT_USER}
+      MQTT_PASSWORD: ${MQTT_PASSWORD}
+      MQTT_TOPIC: ${MQTT_TOPIC:-car/obd}
+      SIM_HZ: ${SIM_HZ:-5}
+      VEHICLE_ID: ${VEHICLE_ID:-my-car}
+    networks: [telemetry]
+    depends_on:
+      mosquitto: { condition: service_healthy }
+
+networks:
+  telemetry:
+    name: ct-telemetry
+
+volumes:
+  mosquitto-data:
+  influxdb-data:
+  grafana-data:
